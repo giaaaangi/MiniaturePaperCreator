@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+
+# Ambienti virtuali
+.venv/
+venv/
+env/
+
+# Editor / sistema
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Output generati e modelli scaricati
+*.pdf
+.rembg/
+.u2net/
