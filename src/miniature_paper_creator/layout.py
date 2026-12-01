@@ -18,6 +18,8 @@ class Entry:
     copies: int = 1
     name: str = ""
     key: object = None  # identifica il ritaglio per la cache delle sagome
+    fit_to_base: bool | None = None  # None = segue l'impostazione generale (LayoutSettings.fit_to_base)
+    close_gaps: bool = True  # sagoma piena (già risolta per questa miniatura)
 
 
 @dataclass
@@ -89,6 +91,18 @@ def pack(sizes: list[tuple[float, float]], page_wh: tuple[float, float], margin:
     return pages
 
 
+def standee_for_entry(e: Entry, cfg: LayoutSettings, dpi: int, standee_cache: dict | None = None) -> Standee:
+    """Sagoma di una miniatura, esattamente come finisce sul foglio. `standee_cache` (opzionale) evita ricalcoli."""
+    fit = cfg.fit_to_base if e.fit_to_base is None else e.fit_to_base
+    key = (e.key if e.key is not None else id(e.cutout), e.size_cells, cfg.key(), dpi, fit, e.close_gaps)
+    st = standee_cache.get(key) if standee_cache is not None else None
+    if st is None:
+        st = build_standee(e.cutout, e.size_cells, cfg, dpi, page_size_mm(cfg), fit, e.close_gaps)
+        if standee_cache is not None:
+            standee_cache[key] = st
+    return st
+
+
 def build_sheets(entries: list[Entry], cfg: LayoutSettings, dpi: int | None = None,
                  standee_cache: dict | None = None) -> Sheets:
     """Costruisce le sagome e le impagina. `standee_cache` (opzionale) evita ricalcoli."""
@@ -98,12 +112,7 @@ def build_sheets(entries: list[Entry], cfg: LayoutSettings, dpi: int | None = No
     sizes: list[tuple[float, float]] = []
     owner: list[int] = []
     for ei, e in enumerate(entries):
-        key = (e.key if e.key is not None else id(e.cutout), e.size_cells, cfg.key(), dpi)
-        st = standee_cache.get(key) if standee_cache is not None else None
-        if st is None:
-            st = build_standee(e.cutout, e.size_cells, cfg, dpi, page_wh)
-            if standee_cache is not None:
-                standee_cache[key] = st
+        st = standee_for_entry(e, cfg, dpi, standee_cache)
         sheets.standees.append(st)
         if st.reduced:
             sheets.reduced.append(e.name)

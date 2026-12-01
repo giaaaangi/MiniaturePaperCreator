@@ -2,12 +2,13 @@
 
 Ogni valore parte da quello generale; appena lo si cambia qui diventa «personalizzato» per quell'immagine
 (etichetta in grassetto) e non segue più il valore generale. «Usa impostazioni generali» azzera tutto.
+Due passi: 1 · scontorno (lento, solo su richiesta) e 2 · rifinitura (veloce, l'anteprima si aggiorna subito).
 """
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QGridLayout, QHBoxLayout, QLabel, QPushButton,
-                               QSpinBox, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
+                               QPushButton, QSpinBox, QVBoxLayout, QWidget)
 
 from ..settings import CUTOUT_MODELS, CutoutSettings
 from .icons import icon
@@ -20,7 +21,7 @@ class ItemCutoutPanel(CollapsibleBox):
     recompute_requested = Signal()
 
     def __init__(self):
-        super().__init__("Scontorno di questa immagine", opened=True)
+        super().__init__("Impostazioni di questa immagine", opened=True)
         self._labels: dict[str, QLabel] = {}
         self._widgets: dict[str, QWidget] = {}
         self._busy = False
@@ -31,55 +32,70 @@ class ItemCutoutPanel(CollapsibleBox):
         self.info.setStyleSheet("color: gray;")
         box.addWidget(self.info)
 
-        g = QGridLayout()
+        # ---- passo 1, lento: il modello AI toglie lo sfondo (parte solo con «Scontorna»)
+        slow = QGroupBox("1 · Rimozione sfondo")
+        g = QGridLayout(slow)
         g.setHorizontalSpacing(10)
         g.setVerticalSpacing(6)
-        box.addLayout(g)
-
         model = QComboBox()
         for k, v in CUTOUT_MODELS.items():
             model.addItem(v, k)
         model.setToolTip("Se manca una parte del soggetto (o ne resta troppo) prova un modello più preciso. "
                          "Al primo uso un nuovo modello viene scaricato.")
         self._add(g, 0, 0, "model", "Qualità", model, lambda: model.currentData(), model.currentIndexChanged)
+        mat = QCheckBox("Bordi finissimi (lento)")
+        mat.setToolTip("Alpha matting: per capelli e pellicce. Molto più lento.")
+        self._add(g, 0, 2, "alpha_matting", None, mat, mat.isChecked, mat.toggled, span=2)
+        self.recompute_btn = QPushButton(" Scontorna questa immagine")
+        self.recompute_btn.setIcon(icon("scissors"))
+        self.recompute_btn.setToolTip("Rifà solo lo scontorno di questa immagine (come «Scontorna» nella barra, ma per una sola)")
+        self.recompute_btn.clicked.connect(self.recompute_requested)
+        g.addWidget(self.recompute_btn, 1, 0, 1, 4)
+        g.setColumnStretch(1, 1)
+        g.setColumnStretch(3, 1)
+        box.addWidget(slow)
 
+        # ---- passo 2, veloce: rifinitura del ritaglio, l'anteprima si aggiorna subito
+        fast = QGroupBox("2 · Ritocco del ritaglio")
+        g = QGridLayout(fast)
+        g.setHorizontalSpacing(10)
+        g.setVerticalSpacing(6)
         edge = QSpinBox(minimum=-10, maximum=40, suffix=" px")
         edge.setToolTip("Stringe (positivo) o allarga (negativo) il contorno: toglie gli aloni dello sfondo.")
-        self._add(g, 0, 2, "edge_shrink", "Pulisci bordi", edge, edge.value, edge.valueChanged)
+        self._add(g, 0, 0, "edge_shrink", "Pulisci bordi", edge, edge.value, edge.valueChanged)
 
         smooth = QDoubleSpinBox(minimum=0, maximum=5, singleStep=0.5, decimals=1, suffix=" px")
-        self._add(g, 1, 0, "smooth", "Ammorbidisci bordo", smooth, smooth.value, smooth.valueChanged)
+        self._add(g, 0, 2, "smooth", "Ammorbidisci bordo", smooth, smooth.value, smooth.valueChanged)
 
         blob = QDoubleSpinBox(minimum=0, maximum=20, singleStep=0.5, decimals=1, suffix=" %")
         blob.setToolTip("Elimina le macchie isolate più piccole di questa percentuale del soggetto principale. "
                         "Metti 0 se perde pezzi staccati (armi, ali…).")
-        self._add(g, 1, 2, "min_blob_pct", "Rimuovi macchie piccole", blob, blob.value, blob.valueChanged)
+        self._add(g, 1, 0, "min_blob_pct", "Rimuovi macchie piccole", blob, blob.value, blob.valueChanged)
 
         holes = QCheckBox("Riempi i buchi interni")
-        self._add(g, 2, 0, "fill_holes", None, holes, holes.isChecked, holes.toggled, span=2)
-        mat = QCheckBox("Bordi finissimi (lento)")
-        mat.setToolTip("Alpha matting: per capelli e pellicce. Molto più lento.")
-        self._add(g, 2, 2, "alpha_matting", None, mat, mat.isChecked, mat.toggled, span=2)
+        holes.setToolTip("Se dentro la figura è rimasto un pezzo di sfondo che il modello ha tolto (es. lo spazio chiuso tra braccio e corpo), lo riempie con l'immagine originale. Non chiude le aperture che arrivano al bordo. Non è la linea di taglio: quella la regola «Sagoma piena».")
+        self._add(g, 1, 2, "fill_holes", None, holes, holes.isChecked, holes.toggled, span=2)
         strip = QCheckBox("Togli il contorno dell'illustrazione")
         strip.setToolTip("Per immagini con un bordo chiaro/colorato disegnato attorno al soggetto (stile adesivo). "
                          "Lo toglie a strati fermandosi dove cambia il colore.")
-        self._add(g, 3, 0, "strip_outline", None, strip, strip.isChecked, strip.toggled, span=2)
+        self._add(g, 2, 0, "strip_outline", None, strip, strip.isChecked, strip.toggled, span=2)
         thick = QSpinBox(minimum=1, maximum=60, suffix=" px")
         thick.setToolTip("Quanti pixel di contorno togliere al massimo (aumenta se ne resta un po').")
-        self._add(g, 3, 2, "strip_outline_px", "Spessore max", thick, thick.value, thick.valueChanged)
+        self._add(g, 2, 2, "strip_outline_px", "Spessore max", thick, thick.value, thick.valueChanged)
+        gaps = QCheckBox("Sagoma piena (chiudi buchi e fessure)")
+        gaps.setToolTip("La linea di taglio chiude le fessure strette (es. tra le gambe) e salta i buchi interni. "
+                        "Spegnila per questa miniatura se vuoi seguire ogni rientranza.")
+        self._add(g, 3, 0, "close_gaps", None, gaps, gaps.isChecked, gaps.toggled, span=4)
         g.setColumnStretch(1, 1)
         g.setColumnStretch(3, 1)
+        box.addWidget(fast)
 
         row = QHBoxLayout()
         self.reset_btn = QPushButton(" Usa impostazioni generali")
         self.reset_btn.setIcon(icon("x"))
         self.reset_btn.clicked.connect(self.reset_requested)
-        self.recompute_btn = QPushButton(" Ricalcola questa immagine")
-        self.recompute_btn.setIcon(icon("refresh"))
-        self.recompute_btn.clicked.connect(self.recompute_requested)
         row.addWidget(self.reset_btn)
         row.addStretch(1)
-        row.addWidget(self.recompute_btn)
         box.addLayout(row)
         self.set_item(None, None, {})
 

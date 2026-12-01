@@ -120,3 +120,125 @@ def test_strip_outline_removes_uniform_border_but_keeps_subject():
     big = postprocess(raw, CutoutSettings(edge_shrink=0, smooth=0, min_blob_pct=0,
                                           strip_outline=True, strip_outline_px=60))
     assert big.width >= 190
+
+
+def test_cut_silhouette_has_no_holes_or_narrow_gaps():
+    from miniature_paper_creator.standee import _solid_silhouette
+
+    mask = np.zeros((200, 200), bool)
+    mask[20:180, 40:160] = True
+    mask[100:180, 95:105] = False  # rientranza stretta (tra le gambe), aperta verso il basso
+    mask[50:60, 70:80] = False  # buco interno (tra pipa e faccia)
+    out = _solid_silhouette(mask, 8)
+    assert out[100:176, 95:105].all() and out[50:60, 70:80].all()
+    assert (out | mask).sum() == out.sum()  # non toglie mai nulla
+    # una rientranza larga resta aperta
+    wide = np.zeros((200, 200), bool)
+    wide[20:180, 20:80] = wide[20:180, 120:180] = True
+    assert not _solid_silhouette(wide, 8)[100:180, 90:110].any()
+
+
+def test_standee_cut_line_has_no_inner_contours():
+    img = Image.new("RGBA", (200, 300), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rectangle((0, 0, 199, 299), fill=(200, 40, 40, 255))
+    d.rectangle((90, 100, 110, 140), fill=(0, 0, 0, 0))  # buco interno nella figura
+    st = build_standee(img, 1.0, LayoutSettings(two_sided=False, fold_line=False), 150, (210, 297))
+    a = np.array(st.image)
+    assert a[:, :, 3][120 * a.shape[0] // 300, a.shape[1] // 2] == 255  # il buco è dentro la sagoma
+
+
+def _arm_figure():
+    """Figura con un braccio che sporge a sinistra e i piedi nella metà destra."""
+    im = Image.new("RGBA", (300, 400), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    d.rectangle((140, 0, 240, 399), fill=(200, 40, 40, 255))  # corpo
+    d.rectangle((0, 100, 140, 130), fill=(200, 40, 40, 255))  # braccio sporgente
+    return im
+
+
+def _feet_and_tab(st, cfg, cut):
+    a = np.array(st.image)[:, :, 3] > 0
+    tab_row = a[-2]  # ultima riga: solo linguetta
+    cols = np.flatnonzero(tab_row)
+    return a.shape[1], (cols[0] + cols[-1] + 1) / 2
+
+
+def test_feet_center_and_tab_centered_on_sheet():
+    from miniature_paper_creator.standee import _feet_center_x
+
+    cut = _arm_figure()
+    assert abs(_feet_center_x(cut) - (190 / 300)) < 0.01
+    cfg = LayoutSettings(two_sided=False, fold_line=False, cut_line=False)
+    wide = build_standee(cut, 1.0, cfg, 200, (210, 297))
+    sym = build_standee(fake_cutout(300, 400), 1.0, cfg, 200, (210, 297))
+    assert wide.width_mm > sym.width_mm + 3  # il foglio si allarga per il braccio
+    W, tab_c = _feet_and_tab(wide, cfg, cut)
+    assert abs(tab_c - W / 2) <= 1  # la linguetta è centrata nel foglio, i piedi sopra di lei
+
+
+def test_fit_to_base_shrinks_instead_of_widening():
+    cut = _arm_figure()
+    cfg = LayoutSettings(two_sided=False, fold_line=False, cut_line=False)
+    wide = build_standee(cut, 1.0, cfg, 200, (210, 297))
+    fit = build_standee(cut, 1.0, cfg, 200, (210, 297), fit_to_base=True)
+    assert abs(fit.width_mm - (25.4 + 2)) < 0.3  # largo quanto la base + margini
+    assert fit.height_mm < wide.height_mm  # figura più piccola
+    # None = usa l'impostazione generale
+    on = LayoutSettings(two_sided=False, fold_line=False, cut_line=False, fit_to_base=True)
+    assert build_standee(cut, 1.0, on, 200, (210, 297)).image.size == fit.image.size
+    # figura simmetrica: identica con o senza l'opzione
+    assert build_standee(fake_cutout(), 1.0, cfg, 200, (210, 297), fit_to_base=True).image.size == \
+        build_standee(fake_cutout(), 1.0, cfg, 200, (210, 297)).image.size
+
+
+def test_tab_width_and_height_settings():
+    cut = fake_cutout()
+    base = LayoutSettings(two_sided=False, fold_line=False, cut_line=False)
+    std = build_standee(cut, 1.0, base, 200, (210, 297))
+    auto = build_standee(cut, 1.0, LayoutSettings(two_sided=False, fold_line=False, cut_line=False, tab_width_mm=0), 200, (210, 297))
+    assert auto.image.size == std.image.size
+    huge = build_standee(cut, 1.0, LayoutSettings(two_sided=False, fold_line=False, cut_line=False, tab_width_mm=99), 200, (210, 297))
+    assert huge.image.size == std.image.size  # limitata alla base
+    narrow = build_standee(cut, 1.0, LayoutSettings(two_sided=False, fold_line=False, cut_line=False, tab_width_mm=10), 200, (210, 297))
+    a = np.array(narrow.image)[:, :, 3] > 0
+    assert abs(a[-2].sum() - 10 * 200 / 25.4) <= 2
+    tall = build_standee(cut, 1.0, LayoutSettings(two_sided=False, fold_line=False, cut_line=False, tab_mm=10), 200, (210, 297))
+    assert abs((tall.height_mm - std.height_mm) - 4) < 0.3
+
+
+def test_close_gaps_opt_out():
+    cut = Image.new("RGBA", (200, 300), (0, 0, 0, 0))
+    d = ImageDraw.Draw(cut)
+    d.rectangle((0, 0, 199, 299), fill=(200, 40, 40, 255))
+    d.rectangle((95, 150, 104, 299), fill=(0, 0, 0, 0))  # fessura stretta tra le "gambe"
+    kw = dict(two_sided=False, fold_line=False, cut_line=False, cut_margin_mm=0.5)
+    closed = np.array(build_standee(cut, 1.0, LayoutSettings(**kw), 200, (210, 297)).image)[:, :, 3]
+    opened = np.array(build_standee(cut, 1.0, LayoutSettings(**kw), 200, (210, 297), close_gaps=False).image)[:, :, 3]
+    h, w = closed.shape
+    assert closed[h * 2 // 3: h - 60, w // 2].all()  # senza opt-out la fessura è chiusa
+    assert not opened[h * 2 // 3: h - 60, w // 2].all()  # con opt-out resta aperta
+
+
+def test_entry_fit_override_in_sheets():
+    cfg = LayoutSettings(two_sided=False)
+    cut = _arm_figure()
+    a = build_sheets([Entry(cut, 1.0, 1, "a")], cfg, 100)
+    b = build_sheets([Entry(cut, 1.0, 1, "a", fit_to_base=True)], cfg, 100)
+    assert b.standees[0].width_mm < a.standees[0].width_mm
+    cache: dict = {}
+    build_sheets([Entry(cut, 1.0, 1, "a", key=1)], cfg, 100, cache)
+    build_sheets([Entry(cut, 1.0, 1, "a", key=1, fit_to_base=True)], cfg, 100, cache)
+    assert len(cache) == 2
+
+
+def test_scale_by_height_but_width_capped_at_base():
+    cfg = LayoutSettings(two_sided=False, fold_line=False, cut_line=False)
+    a = build_standee(fake_cutout(100, 400), 1.0, cfg, 150, (210, 297))
+    b = build_standee(fake_cutout(60, 400), 1.0, cfg, 150, (210, 297))
+    assert abs(a.height_mm - b.height_mm) < 0.3  # strette: stessa altezza
+    wide = build_standee(fake_cutout(400, 400), 1.0, cfg, 150, (210, 297))
+    assert wide.height_mm < a.height_mm  # larga: ridotta per non superare la base
+    assert wide.width_mm <= 25.4 + 2 + 0.3  # mai più larga di quadretto + margini
+    big = build_standee(fake_cutout(400, 400), 2.0, cfg, 150, (210, 297))  # taglia Grande: base da 2 quadretti
+    assert 50.8 < big.width_mm <= 50.8 + 2.3

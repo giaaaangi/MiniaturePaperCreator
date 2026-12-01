@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from PIL import Image
 from PySide6.QtCore import QRectF, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QImage, QPainter, QPixmap
+from PySide6.QtGui import QColor, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QSizePolicy, QToolButton, QVBoxLayout, QWidget
 
 from .icons import icon
@@ -15,16 +15,6 @@ def pil_to_qimage(im: Image.Image) -> QImage:
     return QImage(data, im.width, im.height, 4 * im.width, QImage.Format_RGBA8888).copy()
 
 
-def _checker_brush(size: int = 10) -> QBrush:
-    pm = QPixmap(size * 2, size * 2)
-    pm.fill(QColor(235, 235, 235))
-    p = QPainter(pm)
-    p.fillRect(0, 0, size, size, QColor(200, 200, 200))
-    p.fillRect(size, size, size, size, QColor(200, 200, 200))
-    p.end()
-    return QBrush(pm)
-
-
 def _fit(w: int, h: int, box: QRectF) -> QRectF:
     if w <= 0 or h <= 0:
         return QRectF()
@@ -34,7 +24,7 @@ def _fit(w: int, h: int, box: QRectF) -> QRectF:
 
 
 class CompareView(QWidget):
-    """Originale a sinistra, scontornata (su scacchiera) a destra."""
+    """Originale a sinistra, a destra la miniatura com'è sul foglio (sfondo bianco, linee di taglio e piega)."""
 
     def __init__(self):
         super().__init__()
@@ -42,7 +32,6 @@ class CompareView(QWidget):
         self._orig: QPixmap | None = None
         self._cut: QImage | None = None
         self._message = "Qui vedrai l'originale e lo scontorno\ndella miniatura selezionata"
-        self._checker = _checker_brush()
 
     def show_item(self, orig: QPixmap | None, cut: QImage | None, message: str = ""):
         self._orig, self._cut, self._message = orig, cut, message
@@ -70,27 +59,32 @@ class CompareView(QWidget):
                 p.setPen(pal.placeholderText().color())
                 p.drawText(box, Qt.AlignCenter | Qt.TextWordWrap, self._message)
                 continue
-            r = _fit(src.width(), src.height(), box)
+            pad = 14 if i == 1 else 0  # un po' di carta attorno alla sagoma: il tratteggio non tocca il bordo
+            r = _fit(src.width(), src.height(), box.adjusted(pad, pad, -pad, -pad))
+            paper = r.adjusted(-pad, -pad, pad, pad)
             if i == 1:
-                p.fillRect(r, self._checker)
+                p.fillRect(paper, Qt.white)  # la carta: le parti trasparenti della sagoma restano bianche
             if isinstance(src, QPixmap):
                 p.drawPixmap(r, src, QRectF(src.rect()))
             else:
                 p.drawImage(r, src)
             p.setPen(pal.mid().color())
-            p.drawRect(r)
+            p.drawRect(paper)
 
 
 class PagePreview(QWidget):
     """Mostra le pagine del foglio, con navigazione."""
 
     page_changed = Signal(int)
+    item_clicked = Signal(int)  # id dell'elemento dell'elenco la cui miniatura è stata cliccata
 
     def __init__(self):
         super().__init__()
         self._pages: list[QImage] = []
         self._index = 0
         self._info = ""
+        self._placements: list = []
+        self._page_wh: tuple[float, float] | None = None
         lay = QVBoxLayout(self)
         bar = QHBoxLayout()
         self.prev = QToolButton()
@@ -105,7 +99,8 @@ class PagePreview(QWidget):
         bar.addWidget(self.label, 1)
         bar.addWidget(self.next)
         lay.addLayout(bar)
-        self.canvas = _PageCanvas()
+        self.canvas = _PageCanvas(self._item_at)
+        self.canvas.clicked.connect(self.item_clicked)
         lay.addWidget(self.canvas, 1)
         self.info = QLabel()
         self.info.setWordWrap(True)
@@ -115,8 +110,10 @@ class PagePreview(QWidget):
         self.next.clicked.connect(lambda: self.go(self._index + 1))
         self._refresh()
 
-    def set_pages(self, pages: list[QImage], info: str = ""):
+    def set_pages(self, pages: list[QImage], info: str = "", placements=None, page_wh=None):
         self._pages = pages
+        self._placements = placements or []
+        self._page_wh = page_wh
         self._index = min(self._index, max(0, len(pages) - 1))
         self._info = info
         self._refresh()
@@ -135,11 +132,48 @@ class PagePreview(QWidget):
         self.info.setText(self._info)
 
 
+    def _item_at(self, fx: float, fy: float) -> int | None:
+        """Elemento sotto il punto (frazioni 0-1 della pagina) della pagina mostrata."""
+        if not self._page_wh or self._index >= len(self._placements):
+            return None
+        x, y = fx * self._page_wh[0], fy * self._page_wh[1]
+        for iid, px, py, pw, ph in self._placements[self._index]:
+            if px <= x <= px + pw and py <= y <= py + ph and iid >= 0:
+                return iid
+        return None
+
+
 class _PageCanvas(QWidget):
-    def __init__(self):
+    clicked = Signal(int)
+
+    def __init__(self, hit_test):
         super().__init__()
         self._img: QImage | None = None
+        self._hit = hit_test
         self.setMinimumSize(260, 300)
+        self.setMouseTracking(True)
+
+    def _rect(self) -> QRectF:
+        if self._img is None:
+            return QRectF()
+        return _fit(self._img.width(), self._img.height(), QRectF(self.rect()).adjusted(8, 8, -8, -8))
+
+    def _item_under(self, pos) -> int | None:
+        r = self._rect()
+        if self._img is None or not r.contains(pos.x(), pos.y()):
+            return None
+        return self._hit((pos.x() - r.x()) / r.width(), (pos.y() - r.y()) / r.height())
+
+    def mouseMoveEvent(self, e):
+        over = self._item_under(e.position()) is not None
+        self.setCursor(Qt.PointingHandCursor if over else Qt.ArrowCursor)
+        self.setToolTip("Clic: controlla lo scontorno di questa miniatura" if over else "")
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            iid = self._item_under(e.position())
+            if iid is not None:
+                self.clicked.emit(iid)
 
     def set_image(self, img: QImage | None):
         self._img = img
@@ -153,7 +187,7 @@ class _PageCanvas(QWidget):
             p.setPen(QColor(220, 220, 220))
             p.drawText(self.rect(), Qt.AlignCenter, "L'anteprima del foglio apparirà qui")
             return
-        r = _fit(self._img.width(), self._img.height(), QRectF(self.rect()).adjusted(8, 8, -8, -8))
+        r = self._rect()
         p.fillRect(r.adjusted(3, 3, 3, 3), QColor(0, 0, 0, 70))  # ombra
         p.drawImage(r, self._img)
 
